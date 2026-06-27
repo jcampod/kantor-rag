@@ -1,0 +1,6 @@
+# Dependencies for the offline ingestion pipeline only — NOT needed to run the app,
+# so kept out of the root requirements.txt to keep the Streamlit Cloud image lean.
+pypdf==5.1.0
+sentence-transformers==3.3.1
+pinecone==5.4.2
+tqdm==4.67.1
