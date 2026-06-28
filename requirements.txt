@@ -1,10 +1,7 @@
-# App dependencies (Streamlit Cloud).
-# Pinned for reproducible builds and to keep memory predictable on a 1-vCPU host —
-# a transitive torch/transformers bump can break the build or OOM the app.
-streamlit==1.39.0
-pinecone==5.4.2
-groq==0.13.1
-sentence-transformers==3.3.1
-# Pulled in by sentence-transformers; pinned so the cross-encoder reranker stays stable.
-transformers==4.46.3
-torch==2.5.1
+# Dependencies for the Hugging Face Space (kept identical to the deployed app).
+gradio>=4.0
+groq
+sentence-transformers
+faiss-cpu
+numpy
+einops

@@ -16,8 +16,8 @@ env/
 venv/
 ENV/
 
-# Streamlit secrets (NEVER commit real secrets)
-.streamlit/secrets.toml
+# Search index lives on the Hugging Face Space, not in git (too large)
+database/
 
 # Jupyter
 .ipynb_checkpoints
@@ -32,6 +32,7 @@ ENV/
 .DS_Store
 Thumbs.db
 
-# Pinecone / embeddings cache
+# Embeddings / index cache
 *.pkl
 *.npy
+*.faiss
