@@ -1,189 +1,680 @@
-"""J.R. Kantor Research System — Streamlit UI.
-
-Thin presentation layer over the retrieval/answer pipeline in the ``kantor`` package:
-embed -> Pinecone -> cross-encoder rerank -> threshold -> diversify -> grounded,
-streamed answer with citations and conversation memory.
+r"""
+J.R. Kantor Research System — Hugging Face Spaces App (v2)
+==========================================================
+Powered by:
+  - Embeddings: nomic-ai/nomic-embed-text-v1.5 (768-dim, 8192 token context)
+  - LLM: Groq llama-3.3-70b-versatile
+  - Vector DB: FAISS (local, cosine similarity via inner product)
+  - Frontend: Gradio with dark red academic theme
+  - Index: Page-aware chunking with page number metadata
 """
 
-import streamlit as st
+import gradio as gr
+import os
+import re
+import json
+import pickle
+import numpy as np
+import faiss
+from groq import Groq
+from sentence_transformers import SentenceTransformer
 
-from kantor import config, rag, ui
-from kantor.catalog import DOCUMENT_CATALOG
-from kantor.resources import get_index, get_groq, get_embedder, get_reranker
+# ── Config ──────────────────────────────────────────────────────
+DB_DIR = "./database"
+EMBEDDING_MODEL = "nomic-ai/nomic-embed-text-v1.5"
 
-IMAGE_URL = "https://raw.githubusercontent.com/jcampod/kantor-rag/main/kantor.png"
+# ── Initialize ──────────────────────────────────────────────────
+print("Loading embedding model...")
+model = SentenceTransformer(EMBEDDING_MODEL, trust_remote_code=True)
+print(f"Model loaded: {EMBEDDING_MODEL} (dim={model.get_sentence_embedding_dimension()})")
 
-st.set_page_config(
-    page_title="J.R. Kantor Research System",
-    page_icon="📖",
-    layout="centered",
-    initial_sidebar_state="collapsed",
-)
+print("Loading FAISS index...")
+index = faiss.read_index(os.path.join(DB_DIR, "index.faiss"))
+print(f"FAISS index: {index.ntotal} vectors")
 
-ui.load_css()
-ui.render_header(IMAGE_URL)
+print("Loading metadata...")
+with open(os.path.join(DB_DIR, "index_data.pkl"), "rb") as f:
+    data = pickle.load(f)
+texts = data["texts"]
+metadatas = data["metadatas"]
+print(f"Metadata loaded: {len(texts)} chunks")
 
-# Resources (cached once per process).
-index = get_index()
-groq_client = get_groq()
-embedder = get_embedder()
-reranker = get_reranker()
+# Load summary for stats
+summary_path = os.path.join(DB_DIR, "index_summary.json")
+if os.path.exists(summary_path):
+    with open(summary_path) as f:
+        index_summary = json.load(f)
+else:
+    index_summary = {"total_chunks": len(texts), "total_entries": "?", "types": {}}
 
-# Session state.
-st.session_state.setdefault("history", [])
-st.session_state.setdefault("last_processed_query", None)
-st.session_state.setdefault("query_box", "")
-
-
-@st.cache_data(show_spinner=False)
-def select_passages(query, doc_type, filename, _index, _embedder, _reranker):
-    """Cached retrieval+rerank+threshold. Model args are underscore-prefixed so
-    Streamlit keys the cache on (query, doc_type, filename) only."""
-    return rag.select(query, _index, _embedder, _reranker, doc_type, filename)
-
-
-def _set_query(text):
-    """on_click callback — runs before the script reruns, so writing to the
-    widget-keyed state is allowed (unlike modifying it mid-script)."""
-    st.session_state.query_box = text
-
-
-def _clear_topic():
-    st.session_state.history = []
-    st.session_state.last_processed_query = None
-    st.session_state.query_box = ""
+print("Initializing Groq client...")
+groq_client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
+print("System ready!")
 
 
-# --- Search input -----------------------------------------------------------
-search_col, btn_col = st.columns([8, 1])
-with search_col:
-    # Bound to session_state["query_box"] via key; starter buttons set it directly.
-    query = st.text_input(
-        "Search",
-        key="query_box",
-        placeholder="Enter your research question...",
-        label_visibility="collapsed",
-    )
-with btn_col:
-    search_clicked = st.button("⌕", help="Search", use_container_width=True)
+# ── Search & Answer ─────────────────────────────────────────────
 
-# Starter questions (only before the first answered turn).
-if not st.session_state.history:
-    st.markdown('<div class="starter-row">', unsafe_allow_html=True)
-    st.markdown('<p class="filter-label">Try asking</p>', unsafe_allow_html=True)
-    starter_cols = st.columns(len(ui.STARTER_QUESTIONS))
-    for col, q in zip(starter_cols, ui.STARTER_QUESTIONS):
-        with col:
-            st.button(q, key=f"starter_{hash(q)}", on_click=_set_query, args=(q,))
-    st.markdown("</div>", unsafe_allow_html=True)
-
-# --- Filters ----------------------------------------------------------------
-st.markdown('<p class="filter-label">Filters (optional)</p>', unsafe_allow_html=True)
-filter_col1, filter_col2 = st.columns(2)
-with filter_col1:
-    doc_type = st.selectbox(
-        "Document Type",
-        ["All Types", "Books", "Articles", "Reviews"],
-        index=0,
-        label_visibility="collapsed",
-    )
-with filter_col2:
-    if doc_type != "All Types":
-        titles = ["All " + doc_type] + sorted(DOCUMENT_CATALOG.get(doc_type, []))
-        title_filter = st.selectbox(
-            "Specific Document", titles, index=0, label_visibility="collapsed"
-        )
-    else:
-        title_filter = st.selectbox(
-            "Specific Document",
-            ["Select type first"],
-            index=0,
-            disabled=True,
-            label_visibility="collapsed",
-        )
-
-# "New topic" clear button, shown once a conversation exists.
-if st.session_state.history:
-    st.markdown('<div class="clear-row">', unsafe_allow_html=True)
-    st.button("✕ New topic", key="clear_history", on_click=_clear_topic)
-    st.markdown("</div>", unsafe_allow_html=True)
-
-st.markdown("---")
+TYPE_LABELS = {
+    "Book": "Book",
+    "Article": "Article",
+    "Review": "Book Review",
+    "Observer": "Observer Column",
+}
 
 
-def _should_run(q):
-    """Run only when the user submits something new — avoids re-answering (and
-    appending duplicate history) on every incidental Streamlit rerun."""
-    if not q:
+def format_page_ref(meta):
+    """Format page reference from metadata."""
+    start = meta.get("start_page")
+    end = meta.get("end_page")
+    if not start:
+        return ""
+    if start == end or not end:
+        return f"p. {start}"
+    return f"pp. {start}–{end}"
+
+
+def format_citation(meta):
+    """Build clean APA-style citation with page numbers."""
+    title = meta.get("title", "Unknown").strip()
+    year = meta.get("year", "n.d.")
+    doc_type = meta.get("type", "")
+    label = TYPE_LABELS.get(doc_type, doc_type)
+    page_ref = format_page_ref(meta)
+
+    citation = f"Kantor, J.R. ({year}). *{title}* [{label}]"
+    if page_ref:
+        citation += f", {page_ref}"
+    return citation
+
+
+def format_citation_for_llm(meta):
+    """Shorter citation for the LLM context window."""
+    title = meta.get("title", "Unknown").strip()
+    year = meta.get("year", "n.d.")
+    page_ref = format_page_ref(meta)
+    cite = f"Kantor ({year}), \"{title}\""
+    if page_ref:
+        cite += f", {page_ref}"
+    return cite
+
+
+def is_valid_chunk(text):
+    """Filter out chunks that are just punctuation, numbers, or metadata."""
+    if not text or len(text.strip()) < 30:
         return False
-    if search_clicked:
-        return True
-    return q != st.session_state.last_processed_query
+    alphanumeric = re.sub(r"[^a-zA-Z]", "", text)
+    return len(alphanumeric) >= 20
 
 
-# --- Answer -----------------------------------------------------------------
-if _should_run(query):
-    st.session_state.last_processed_query = query
-    history = st.session_state.history
+def is_metadata_heavy(text, meta):
+    """Detect chunks that are mostly title/abstract/journal metadata.
+    These match keywords well but contain little substantive content."""
+    t = text.lower()
+    # Page 1 chunks with telltale signs of abstracts/headers
+    if meta.get('start_page', 0) == 1:
+        signals = 0
+        if 'abstract' in t: signals += 2
+        if 'resumen' in t: signals += 2
+        if 'vol.' in t or 'vol ' in t: signals += 1
+        if 'pp.' in t or 'pp ' in t: signals += 1
+        if 'university' in t and 'indiana' in t.lower(): signals += 1
+        if 'revista' in t or 'journal' in t: signals += 1
+        if signals >= 3:
+            return True
+    return False
+
+
+def search_faiss(query, k=25):
+    """Search FAISS with nomic embeddings. Demotes metadata-heavy chunks."""
+    prefixed = f"search_query: {query}"
+    query_vec = model.encode([prefixed], normalize_embeddings=True).astype("float32")
+    scores, indices = index.search(query_vec, k)
+    results = []
+    for score, idx in zip(scores[0], indices[0]):
+        if idx < 0 or idx >= len(texts):
+            continue
+        text = texts[idx]
+        meta = metadatas[idx]
+        if is_valid_chunk(text):
+            # Penalize metadata-heavy chunks (title pages, abstracts)
+            effective_score = float(score)
+            if is_metadata_heavy(text, meta):
+                effective_score -= 0.15
+            results.append({
+                "text": text,
+                "meta": meta,
+                "score": effective_score,
+            })
+    # Re-sort by effective score
+    results.sort(key=lambda r: -r["score"])
+    return results
+
+
+def deduplicate_results(results, max_results=8):
+    """Deduplicate by content similarity AND by title.
+    - Skip chunks with near-identical text (catches journal issue duplicates)
+    - Allow up to 2 chunks from the same work"""
+    seen_text_starts = set()
+    title_counts = {}
+    unique = []
+
+    for r in results:
+        # Content dedup: skip if first 150 chars match something already selected
+        text_key = r["text"][:150].strip().lower()
+        if text_key in seen_text_starts:
+            continue
+        seen_text_starts.add(text_key)
+
+        # Title dedup: max 2 per work
+        title = r["meta"].get("title", "")
+        count = title_counts.get(title, 0)
+        if count >= 2:
+            continue
+        title_counts[title] = count + 1
+        unique.append(r)
+
+        if len(unique) >= max_results:
+            break
+
+    return unique
+
+
+def search_and_answer(query):
+    """Main RAG pipeline: search -> context -> LLM -> answer."""
+    if not query or len(query.strip()) < 3:
+        return "Please enter a research question (at least 3 characters).", ""
 
     try:
-        # Reformulate follow-ups so pronouns/ellipsis still retrieve well.
-        if config.CONDENSE_ENABLED and history:
-            search_text = rag.condense_query(groq_client, history, query)
-        else:
-            search_text = rag.retrieval_query(history, query)
+        results = search_faiss(query, k=20)
+        unique_results = deduplicate_results(results, max_results=8)
 
-        with st.spinner("Searching the corpus..."):
-            passages, near_misses = select_passages(
-                search_text, doc_type, title_filter, index, embedder, reranker
-            )
+        if not unique_results:
+            return "No relevant passages found for this query. Try rephrasing your question.", ""
 
-        if passages:
-            context, source_refs = rag.build_context(passages)
+        # Build context for LLM
+        context = ""
+        source_refs = ""
+        sources_display = []
 
-            st.markdown("### Answer")
-            with st.container(key="answer"):
-                answer = st.write_stream(
-                    rag.answer_stream(
-                        groq_client, query, history, context, source_refs
-                    )
-                )
+        for i, r in enumerate(unique_results, 1):
+            llm_citation = format_citation_for_llm(r["meta"])
+            display_citation = format_citation(r["meta"])
 
-            # Record the turn (bounded) for follow-up context.
-            history.append({"query": query, "answer": answer})
-            del history[: max(0, len(history) - config.HISTORY_TURNS)]
+            context += f"\n[Source {i}: {llm_citation}]\n{r['text']}\n"
+            source_refs += f"- Source {i}: {llm_citation}\n"
+            sources_display.append({
+                "num": i,
+                "citation": display_citation,
+                "text": r["text"],
+            })
 
-            st.download_button(
-                label="📥 Download Results",
-                data=ui.build_download_text(
-                    query, doc_type, title_filter, answer, passages
-                ),
-                file_name="kantor_search.txt",
-                mime="text/plain",
-            )
+        # LLM call
+        response = groq_client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=[
+                {
+                    "role": "system",
+                    "content": f"""You are a research assistant specializing in J.R. Kantor's interbehavioral psychology. Your audience includes students, researchers, and academics exploring Kantor's work.
 
-            ui.render_sources(passages)
-        else:
-            ui.render_refusal(near_misses)
+Answer the question based ONLY on the provided source excerpts from Kantor's works.
 
-    except Exception:
-        st.error(
-            "Something went wrong while answering. Please try again in a moment."
+Guidelines:
+1. Cite every substantive claim using [Source X] notation.
+2. Synthesize across multiple sources when they address the same topic.
+3. Use clear academic prose — be thorough but accessible.
+4. If different sources show how Kantor's thinking evolved over time, note this.
+5. Do NOT cite authors other than Kantor unless they appear in the excerpts.
+6. Do NOT invent or fabricate any references.
+7. If the excerpts don't fully address the question, state what IS covered and note the limitation.
+
+Available sources:
+{source_refs}"""
+                },
+                {
+                    "role": "user",
+                    "content": f"Excerpts from Kantor's works:\n{context}\n\nQuestion: {query}"
+                }
+            ],
+            temperature=0.4,
+            max_tokens=1200,
+            frequency_penalty=0.3,
         )
 
-# Previous turns, kept discoverable without cluttering the single-shot view.
-if len(st.session_state.history) > 1:
-    with st.expander("Previous questions in this session"):
-        for turn in st.session_state.history[:-1]:
-            st.markdown(f"**Q:** {turn['query']}")
+        answer = response.choices[0].message.content
 
-# --- Footer -----------------------------------------------------------------
-st.markdown(
-    '<p class="footer-caption">19 Books • 91 Articles • 21 Reviews • 1915–1984</p>',
-    unsafe_allow_html=True,
-)
-st.markdown(
-    '<p class="footer-caption"><a href="https://interbehavioral.com/contact/" '
-    'target="_blank" style="color: #b8232f;">Provide feedback</a></p>',
-    unsafe_allow_html=True,
-)
+        # Build sources display
+        sources_md = ""
+        for s in sources_display:
+            sources_md += f"**Source {s['num']}:** {s['citation']}\n\n"
+            display_text = s["text"][:600] + "..." if len(s["text"]) > 600 else s["text"]
+            sources_md += f"<details><summary>View passage</summary>\n\n{display_text}\n\n</details>\n\n---\n\n"
+
+        return answer, sources_md
+
+    except Exception as e:
+        return f"An error occurred: {str(e)}\n\nPlease try again or rephrase your question.", ""
+
+
+def set_query_and_search(question):
+    """Helper for example buttons."""
+    answer, sources = search_and_answer(question)
+    return question, answer, sources
+
+
+# ── Bibliography ────────────────────────────────────────────────
+
+def build_bibliography():
+    """Build bibliography from indexed metadata."""
+    bib = {}
+    seen = set()
+    for meta in metadatas:
+        title = meta.get("title", "Unknown")
+        year = meta.get("year", "")
+        key = f"{year}_{title}"
+        if key in seen:
+            continue
+        seen.add(key)
+        doc_type = meta.get("type", "Other")
+        label = TYPE_LABELS.get(doc_type, doc_type)
+        if label not in bib:
+            bib[label] = []
+        bib[label].append(f"Kantor, J.R. ({year}). *{title}*")
+    for label in bib:
+        bib[label] = sorted(set(bib[label]))
+    return bib
+
+BIBLIOGRAPHY = build_bibliography()
+
+
+# ── Gradio Interface ────────────────────────────────────────────
+
+EXAMPLE_QUESTIONS = [
+    "What is Kantor's view on the mind-body problem?",
+    "How does Kantor define stimulus function and response function?",
+    "What is the interbehavioral field and what are its components?",
+    "How does Kantor critique mentalism in psychology?",
+    "What is Kantor's position on the relationship between psychology and physics?",
+    "How does Kantor approach the study of language and linguistics?",
+]
+
+CUSTOM_CSS = """
+/* ── Fonts ─────────────────────────────────────────────────────
+   Newsreader: a literary serif for headings + reading text.
+   Inter: a clean sans for UI chrome (labels, buttons, stats). */
+@import url('https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;0,6..72,700;1,6..72,400&family=Inter:wght@400;500;600;700&display=swap');
+
+:root {
+    --kantor-red: #8B1A1A;
+    --kantor-red-deep: #6E1212;
+    --kantor-red-bright: #A52A2A;
+    --kantor-red-wash: #FBF3F3;
+    --ink: #2A2320;
+    --muted: #6F6A66;
+    --line: #ECE3E3;
+    --serif: 'Newsreader', Georgia, 'Times New Roman', serif;
+    --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}
+
+/* ── Kill the inner scrollbar: let content flow on one page ───── */
+html, body {
+    height: auto !important;
+    min-height: 0 !important;
+    overflow-x: hidden !important;
+    background: #ffffff !important;
+}
+gradio-app {
+    display: block !important;
+    height: auto !important;
+    background: #ffffff !important;
+}
+.gradio-container {
+    font-family: var(--serif) !important;
+    color: var(--ink) !important;
+    max-width: 900px !important;
+    margin: 0 auto !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    padding: 0 1.1rem 2.5rem !important;
+}
+.gradio-container .main,
+.gradio-container .contain,
+.gradio-container .wrap,
+.gradio-container .app {
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+}
+
+/* Hide Gradio's default footer ("Use via API · Built with Gradio") */
+footer { display: none !important; }
+
+/* ── Typography ───────────────────────────────────────────────── */
+.gradio-container h1,
+.gradio-container h2,
+.gradio-container h3 {
+    font-family: var(--serif) !important;
+    color: var(--ink) !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.2px;
+}
+.gradio-container p,
+.gradio-container li {
+    font-family: var(--serif) !important;
+    font-size: 1.05rem;
+    line-height: 1.7;
+    color: var(--ink);
+}
+.gradio-container label span,
+.gradio-container .stats,
+.gradio-container button,
+.footer-text { font-family: var(--sans) !important; }
+
+/* ── Header ───────────────────────────────────────────────────── */
+.header-container {
+    background: linear-gradient(135deg, #6E1212 0%, #8B1A1A 48%, #A52A2A 100%);
+    color: #fff;
+    padding: 2.7rem 2rem 2.3rem;
+    border-radius: 16px;
+    margin: 1.2rem 0 1.5rem;
+    text-align: center;
+    box-shadow: 0 12px 34px rgba(110, 18, 18, 0.20);
+}
+.header-container h1 {
+    font-family: var(--serif) !important;
+    font-size: 2.5rem;
+    font-weight: 600;
+    margin: 0 0 0.45rem 0;
+    color: #ffffff !important;
+    letter-spacing: 0.3px;
+}
+.header-container .subtitle {
+    font-family: var(--sans) !important;
+    font-size: 1.04rem;
+    font-weight: 400;
+    color: rgba(255, 255, 255, 0.93) !important;
+    margin: 0.2rem 0;
+}
+.header-container .lang-note {
+    font-family: var(--sans) !important;
+    display: inline-block;
+    margin-top: 0.9rem;
+    padding: 0.28rem 0.85rem;
+    border: 1px solid rgba(255, 255, 255, 0.45);
+    border-radius: 999px;
+    font-size: 0.8rem;
+    letter-spacing: 0.3px;
+    color: rgba(255, 255, 255, 0.92) !important;
+}
+.header-container .stats {
+    font-family: var(--sans) !important;
+    font-size: 0.78rem;
+    letter-spacing: 0.8px;
+    text-transform: uppercase;
+    color: rgba(255, 255, 255, 0.78) !important;
+    margin-top: 0.9rem;
+    font-style: normal;
+}
+
+/* ── Intro line ───────────────────────────────────────────────── */
+.intro-text p {
+    color: var(--muted) !important;
+    font-size: 1.06rem;
+    line-height: 1.7;
+}
+
+/* ── Search input ─────────────────────────────────────────────── */
+.gradio-container textarea,
+.gradio-container input[type="text"] {
+    font-family: var(--serif) !important;
+    font-size: 1.06rem !important;
+    border-radius: 12px !important;
+    border: 1.5px solid #E3D7D7 !important;
+    background: #fff !important;
+    transition: border-color .15s ease, box-shadow .15s ease;
+}
+.gradio-container textarea:focus,
+.gradio-container input[type="text"]:focus {
+    border-color: var(--kantor-red) !important;
+    box-shadow: 0 0 0 3px rgba(139, 26, 26, 0.12) !important;
+    outline: none !important;
+}
+
+/* ── Primary search button ────────────────────────────────────── */
+.primary-btn, .primary-btn button {
+    background: var(--kantor-red) !important;
+    border: none !important;
+    border-radius: 12px !important;
+    min-height: 46px !important;
+    font-family: var(--sans) !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.3px;
+    color: #fff !important;
+    box-shadow: 0 2px 8px rgba(139, 26, 26, 0.22) !important;
+    transition: background .15s ease, transform .12s ease;
+}
+.primary-btn:hover, .primary-btn button:hover {
+    background: var(--kantor-red-bright) !important;
+    transform: translateY(-1px);
+}
+
+/* ── Example question chips ───────────────────────────────────── */
+.example-btn button {
+    border: 1px solid #E6D2D2 !important;
+    color: var(--kantor-red) !important;
+    background: #fff !important;
+    font-family: var(--sans) !important;
+    font-size: 0.9rem !important;
+    font-weight: 500 !important;
+    border-radius: 999px !important;
+    padding: 0.55rem 1rem !important;
+    box-shadow: none !important;
+    transition: all .15s ease !important;
+    white-space: normal !important;
+    line-height: 1.35 !important;
+}
+.example-btn button:hover {
+    background: var(--kantor-red-wash) !important;
+    border-color: var(--kantor-red) !important;
+    transform: translateY(-1px);
+}
+
+/* ── Answer ───────────────────────────────────────────────────── */
+.answer-box {
+    font-family: var(--serif) !important;
+    background: #ffffff;
+    border: 1px solid var(--line);
+    border-left: 4px solid var(--kantor-red);
+    border-radius: 10px;
+    padding: 1.2rem 1.45rem;
+    line-height: 1.8;
+    font-size: 1.07rem;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
+}
+.answer-box p { font-size: 1.07rem; line-height: 1.8; }
+
+/* ── Disclosure caret on the LEFT for all accordions ──────────── */
+.gradio-container .label-wrap {
+    flex-direction: row-reverse !important;
+    justify-content: flex-end !important;
+    gap: 0.6rem !important;
+    align-items: center !important;
+}
+.gradio-container .label-wrap .icon {
+    color: var(--kantor-red) !important;
+    margin: 0 !important;
+}
+
+/* Generic accordion frame (bibliography sections) */
+.gradio-container .accordion,
+.gradio-container [class*="accordion"] {
+    border: 1px solid var(--line) !important;
+    border-radius: 10px !important;
+    margin: 0.4rem 0 !important;
+}
+
+/* "View passage" details inside the sources panel */
+details {
+    background: #FAFAFA;
+    border: 1px solid #ECECEC;
+    border-radius: 8px;
+    padding: 0.75rem 0.9rem;
+    margin: 0.35rem 0;
+    font-family: var(--serif);
+    font-size: 0.95rem;
+    line-height: 1.6;
+}
+details summary {
+    cursor: pointer;
+    color: var(--kantor-red);
+    font-weight: 600;
+    font-family: var(--sans);
+}
+
+/* ── Sources accordion (red framed) ───────────────────────────── */
+.sources-accordion {
+    border: 1.5px solid var(--kantor-red) !important;
+    border-radius: 12px !important;
+    margin-top: 0.5rem !important;
+    overflow: hidden !important;
+}
+.sources-accordion > .label-wrap {
+    background-color: var(--kantor-red-wash) !important;
+    padding: 0.85rem 1.1rem !important;
+}
+.sources-accordion > .label-wrap span {
+    font-family: var(--sans) !important;
+    font-weight: 600 !important;
+    color: var(--kantor-red) !important;
+    font-size: 1.02rem !important;
+}
+.sources-accordion > .label-wrap:hover {
+    background-color: #F5E0E0 !important;
+}
+
+/* ── Footer ───────────────────────────────────────────────────── */
+.footer-text {
+    text-align: center;
+    color: var(--muted);
+    font-size: 0.85rem;
+    padding: 1.2rem 0 0.4rem;
+}
+.footer-text a { color: var(--kantor-red); text-decoration: none; }
+.footer-text a:hover { text-decoration: underline; }
+
+/* Section dividers a touch softer */
+.gradio-container hr { border: none; border-top: 1px solid var(--line); margin: 1.3rem 0; }
+"""
+
+ENTER_JS = """
+() => {
+    document.addEventListener('keydown', function(e) {
+        if (e.key === 'Enter' && !e.shiftKey) {
+            const textarea = document.querySelector('textarea');
+            if (textarea && document.activeElement === textarea) {
+                e.preventDefault();
+                const buttons = document.querySelectorAll('button');
+                for (const btn of buttons) {
+                    if (btn.textContent.trim() === 'Search') {
+                        btn.click();
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+"""
+
+with gr.Blocks(css=CUSTOM_CSS, theme=gr.themes.Base(), js=ENTER_JS) as demo:
+
+    gr.HTML(f"""
+    <div class="header-container">
+        <h1>J.R. Kantor Research System</h1>
+        <div class="subtitle">Search through Kantor's complete works on interbehavioral psychology</div>
+        <div class="lang-note">Questions welcome in English or Spanish &middot; Preguntas en inglés o español</div>
+        <div class="stats">{index_summary.get('total_entries', '?')} Works &middot; {index_summary.get('total_chunks', '?'):,} Indexed Passages &middot; 1915&ndash;1984</div>
+    </div>
+    """)
+
+    gr.Markdown("Enter a research question and the system will search across Kantor's indexed works, "
+                "identify the most relevant passages, and generate a synthesized answer with citations.",
+                elem_classes="intro-text")
+
+    with gr.Row():
+        query_input = gr.Textbox(
+            label="Research Question",
+            placeholder="e.g., What is Kantor's view on the mind-body problem?",
+            lines=1,
+            scale=4,
+        )
+        search_btn = gr.Button("Search", variant="primary", scale=1, elem_classes="primary-btn")
+
+    gr.Markdown("**Example questions:**")
+    with gr.Row(elem_classes="example-btn"):
+        ex1 = gr.Button(EXAMPLE_QUESTIONS[0], size="sm")
+        ex2 = gr.Button(EXAMPLE_QUESTIONS[1], size="sm")
+        ex3 = gr.Button(EXAMPLE_QUESTIONS[2], size="sm")
+    with gr.Row(elem_classes="example-btn"):
+        ex4 = gr.Button(EXAMPLE_QUESTIONS[3], size="sm")
+        ex5 = gr.Button(EXAMPLE_QUESTIONS[4], size="sm")
+        ex6 = gr.Button(EXAMPLE_QUESTIONS[5], size="sm")
+
+    gr.Markdown("---")
+
+    answer_output = gr.Markdown(label="Answer", elem_classes="answer-box")
+
+    with gr.Accordion("Sources & Passages", open=False, elem_classes="sources-accordion"):
+        sources_output = gr.Markdown(label="Sources")
+
+    search_btn.click(
+        fn=search_and_answer,
+        inputs=[query_input],
+        outputs=[answer_output, sources_output],
+    )
+    query_input.submit(
+        fn=search_and_answer,
+        inputs=[query_input],
+        outputs=[answer_output, sources_output],
+    )
+
+    for btn, q in [(ex1, EXAMPLE_QUESTIONS[0]), (ex2, EXAMPLE_QUESTIONS[1]),
+                   (ex3, EXAMPLE_QUESTIONS[2]), (ex4, EXAMPLE_QUESTIONS[3]),
+                   (ex5, EXAMPLE_QUESTIONS[4]), (ex6, EXAMPLE_QUESTIONS[5])]:
+        btn.click(
+            fn=set_query_and_search,
+            inputs=[gr.State(q)],
+            outputs=[query_input, answer_output, sources_output],
+        )
+
+    gr.Markdown("---")
+    gr.Markdown("### Indexed Works")
+    gr.Markdown(f"*{index_summary.get('total_entries', '?')} works currently indexed. "
+                f"Additional bibliography entries are pending digitization.*")
+
+    type_order = ["Book", "Article", "Observer Column", "Book Review"]
+
+    for label in type_order:
+        if label in BIBLIOGRAPHY:
+            items = BIBLIOGRAPHY[label]
+            with gr.Accordion(f"{label}s ({len(items)})", open=False):
+                bib_text = "\n".join([f"- {item}" for item in items])
+                gr.Markdown(bib_text)
+
+    for label in sorted(BIBLIOGRAPHY.keys()):
+        if label not in type_order:
+            items = BIBLIOGRAPHY[label]
+            with gr.Accordion(f"{label} ({len(items)})", open=False):
+                bib_text = "\n".join([f"- {item}" for item in items])
+                gr.Markdown(bib_text)
+
+    gr.HTML("""
+    <div class="footer-text">
+        <a href="https://interbehavioral.com" target="_blank">interbehavioral.com</a> &middot;
+        <a href="https://interbehavioral.com/contact/" target="_blank">Feedback</a>
+    </div>
+    """)
+
+
+if __name__ == "__main__":
+    demo.launch()
